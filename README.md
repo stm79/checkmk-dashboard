@@ -58,6 +58,7 @@ Everything else, briefly:
 | **Tiny & air-gapped-friendly** | One FastAPI app, native (systemd + nginx) or container (Podman/Docker). No CDN calls, no outbound dependencies; offline installs are first-class. |
 | **Runs on Checkmk Community** | A pure presentation layer over the REST API — no commercial edition or license tier required. |
 | **Distributed-monitoring aware** | Filter to a single site, or show them all. |
+| **Tag & label filters** | Show only hosts with certain Checkmk host tags/labels, or hide some — e.g. `criticality:prod` but not `location:lab`. |
 
 How alerts are sorted:
 

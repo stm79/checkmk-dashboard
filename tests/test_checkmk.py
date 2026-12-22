@@ -219,3 +219,74 @@ async def test_get_problems_raises_on_http_error(monkeypatch):
     async with httpx2.AsyncClient(transport=transport) as client:
         with pytest.raises(httpx2.HTTPStatusError):
             await mod.get_problems(client)
+
+
+# ---------------------------------------------------------------------------
+# Host tag / label filtering
+# ---------------------------------------------------------------------------
+
+_FILTER_VARS = ("CMK_TAGS_INCLUDE", "CMK_TAGS_EXCLUDE", "CMK_LABELS_INCLUDE", "CMK_LABELS_EXCLUDE")
+
+
+def _svc(host, tags=None, host_labels=None, labels=None, state=2):
+    return {"extensions": {
+        "host_name": host, "description": "svc", "state": state,
+        "plugin_output": "", "acknowledged": 0, "comments_with_extra_info": [],
+        "last_state_change": "", "host_tags": tags or {},
+        "host_labels": host_labels or {}, "labels": labels or {},
+    }}
+
+
+FILTER_SERVICES = [
+    _svc("prod-ber", tags={"criticality": "prod", "location": "berlin", "snmp_ds": "no-snmp"},
+         host_labels={"team": "net"}),
+    _svc("prod-ham", tags={"criticality": "prod", "location": "hamburg", "snmp": "snmp"},
+         host_labels={"team": "sys"}, labels={"customer": "acme"}),
+    _svc("test-ber", tags={"criticality": "test", "location": "berlin"},
+         host_labels={"team": "net", "cmk/os_family": "linux"}),
+    _svc("legacy",   tags=[["criticality", "prod"]]),  # list-of-pairs form
+]
+
+
+@pytest.fixture
+def filtered(monkeypatch):
+    """Return a coroutine factory: run get_problems with the given filter env."""
+    async def run(**filters):
+        for var in _FILTER_VARS:
+            monkeypatch.setenv(var, filters.get(var, ""))
+        mod = _reload_checkmk(CMK_URL="http://mock", CMK_USER="u", CMK_SECRET="s", CMK_SITE="")
+        transport = MockTransport({"value": FILTER_SERVICES})
+        async with httpx2.AsyncClient(transport=transport) as client:
+            result = await mod.get_problems(client)
+        return {i["host"] for bucket in result.values() for i in bucket}
+    yield run
+    sys.modules.pop("checkmk", None)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("env, expected", [
+    ({}, {"prod-ber", "prod-ham", "test-ber", "legacy"}),
+    ({"CMK_TAGS_INCLUDE": "criticality:prod"}, {"prod-ber", "prod-ham", "legacy"}),
+    ({"CMK_TAGS_INCLUDE": "criticality:prod, location:berlin"}, {"prod-ber"}),
+    ({"CMK_TAGS_INCLUDE": "location:berlin|location:hamburg"}, {"prod-ber", "prod-ham", "test-ber"}),
+    ({"CMK_TAGS_INCLUDE": "location:*"}, {"prod-ber", "prod-ham", "test-ber"}),
+    ({"CMK_TAGS_INCLUDE": "snmp"}, {"prod-ham"}),            # bare = tag id
+    ({"CMK_TAGS_INCLUDE": "prod", "CMK_TAGS_EXCLUDE": "berlin"}, {"prod-ham", "legacy"}),
+    ({"CMK_TAGS_EXCLUDE": "criticality:test,snmp"}, {"prod-ber", "legacy"}),
+    ({"CMK_LABELS_INCLUDE": "team:net"}, {"prod-ber", "test-ber"}),
+    ({"CMK_LABELS_INCLUDE": "customer"}, {"prod-ham"}),     # bare = label key, service label
+    ({"CMK_LABELS_INCLUDE": "cmk/os_family:linux"}, {"test-ber"}),
+    ({"CMK_LABELS_EXCLUDE": "team"}, {"legacy"}),
+    ({"CMK_TAGS_INCLUDE": "criticality:prod", "CMK_LABELS_EXCLUDE": "team:sys"}, {"prod-ber", "legacy"}),
+])
+async def test_filters(filtered, env, expected):
+    assert await filtered(**env) == expected
+
+
+@pytest.mark.parametrize("raw", ["criticality:", ":prod", "a|", "a:b|:c"])
+def test_invalid_filter_raises(monkeypatch, raw):
+    monkeypatch.setenv("CMK_TAGS_INCLUDE", raw)
+    sys.modules.pop("checkmk", None)
+    with pytest.raises(RuntimeError, match="CMK_TAGS_INCLUDE"):
+        import checkmk  # noqa: F401
+    sys.modules.pop("checkmk", None)

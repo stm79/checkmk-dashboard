@@ -20,6 +20,80 @@ _TICKET_RE = re.compile(
 )
 
 
+# --- Host tag / label filtering ---------------------------------------------
+#
+# Each variable is a comma-separated list of terms. A term is one or more
+# alternatives separated by "|" (OR). An alternative is:
+#   key:value   exact match (tag group:tag id, or label key:value)
+#   key:*       tag group / label key present, any value
+#   value       tags: this tag id in any group (also aux tags like "snmp")
+#               labels: this label key present, any value
+# INCLUDE: every term must match (AND). EXCLUDE: any matching term drops the service.
+# Labels are matched against host labels and service labels together.
+
+def _parse_filter(raw: str | None, name: str) -> list[list[tuple[str, str | None]]]:
+    """Parse a filter env var into terms → alternatives → (key, value|None)."""
+    terms = []
+    for term in (raw or "").split(","):
+        if not term.strip():
+            continue
+        alts = []
+        for alt in term.split("|"):
+            alt = alt.strip()
+            key, sep, value = alt.partition(":")
+            key, value = key.strip(), value.strip()
+            if not key or (sep and not value):
+                raise RuntimeError(f"Invalid entry {alt!r} in {name}.")
+            alts.append((key, value if sep else None))
+        terms.append(alts)
+    return terms
+
+
+TAGS_INCLUDE   = _parse_filter(os.getenv("CMK_TAGS_INCLUDE"),   "CMK_TAGS_INCLUDE")
+TAGS_EXCLUDE   = _parse_filter(os.getenv("CMK_TAGS_EXCLUDE"),   "CMK_TAGS_EXCLUDE")
+LABELS_INCLUDE = _parse_filter(os.getenv("CMK_LABELS_INCLUDE"), "CMK_LABELS_INCLUDE")
+LABELS_EXCLUDE = _parse_filter(os.getenv("CMK_LABELS_EXCLUDE"), "CMK_LABELS_EXCLUDE")
+
+
+def _as_dict(value) -> dict[str, str]:
+    """Checkmk returns dict columns as JSON objects; tolerate [[k, v], ...] too."""
+    if isinstance(value, dict):
+        return {str(k): str(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return {str(p[0]): str(p[1]) for p in value if isinstance(p, (list, tuple)) and len(p) == 2}
+    return {}
+
+
+def _alt_matches(key: str, value: str | None, mapping: dict[str, str], bare_is_value: bool) -> bool:
+    if value is None:
+        return key in mapping.values() if bare_is_value else key in mapping
+    if value == "*":
+        return key in mapping
+    return mapping.get(key) == value
+
+
+def _term_matches(term, mappings: list[dict[str, str]], bare_is_value: bool) -> bool:
+    return any(
+        _alt_matches(key, value, m, bare_is_value)
+        for key, value in term
+        for m in mappings
+    )
+
+
+def _passes_filters(ext: dict) -> bool:
+    tags   = [_as_dict(ext.get("host_tags"))]
+    labels = [_as_dict(ext.get("host_labels")), _as_dict(ext.get("labels"))]
+    for mappings, include, exclude, bare_is_value in (
+        (tags,   TAGS_INCLUDE,   TAGS_EXCLUDE,   True),
+        (labels, LABELS_INCLUDE, LABELS_EXCLUDE, False),
+    ):
+        if not all(_term_matches(t, mappings, bare_is_value) for t in include):
+            return False
+        if any(_term_matches(t, mappings, bare_is_value) for t in exclude):
+            return False
+    return True
+
+
 # comments_with_extra_info entries are [id, author, comment, entry_type, entry_time];
 # entry_type 4 is an acknowledgement (1 user, 2 downtime, 3 flapping).
 _ACK_COMMENT_TYPE = 4
@@ -62,6 +136,9 @@ async def get_problems(client: httpx2.AsyncClient) -> dict:
                 "acknowledged",
                 "comments_with_extra_info",
                 "last_state_change",
+                "host_tags",
+                "host_labels",
+                "labels",
             ],
         },
     )
@@ -75,6 +152,8 @@ async def get_problems(client: httpx2.AsyncClient) -> dict:
 
     for svc in services:
         ext = svc.get("extensions", {})
+        if not _passes_filters(ext):
+            continue
         # The acknowledgement text stays server-side: it can hold internal notes,
         # and this page is meant to be shown to clients. Only the ticket number goes out.
         ack_comment = " ".join(

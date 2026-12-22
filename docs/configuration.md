@@ -17,6 +17,10 @@ For where the `.env` file lives and how to secure it, see the
 | `CMK_USER` | Yes | — | Username of the Checkmk automation user |
 | `CMK_SECRET` | Yes | — | Automation secret of that user |
 | `CMK_SITE` | No | *(all sites)* | Site name to filter on; empty shows all sites (see [site filtering](#filtering-by-site-distributed-monitoring)) |
+| `CMK_TAGS_INCLUDE` | No | *(no filter)* | Only show services whose host has all of these host tags (see [tag & label filtering](#filtering-by-host-tags-and-labels)) |
+| `CMK_TAGS_EXCLUDE` | No | *(no filter)* | Hide services whose host has any of these host tags |
+| `CMK_LABELS_INCLUDE` | No | *(no filter)* | Only show services that have all of these host or service labels |
+| `CMK_LABELS_EXCLUDE` | No | *(no filter)* | Hide services that have any of these host or service labels |
 | `TICKET_PATTERN` | No | `INC` | Ticket prefix used to detect ticket numbers in acknowledgement comments (see [ticket filtering](#ticket-filtering)) |
 | `DASHBOARD_TITLE` | No | `Monitoring Dashboard` | Title shown in the navbar and browser tab |
 | `DASHBOARD_LOGO` | No | *(default icon)* | Filename of a logo in `static/` (e.g. `logo.svg`); empty uses the built-in icon (see [company logo](#adding-a-company-logo)) |
@@ -93,6 +97,46 @@ If you run Checkmk in distributed monitoring mode, set `CMK_SITE` to show alerts
 site. Alerts from connected remote sites are filtered out.
 
 Leave `CMK_SITE` empty to show alerts from all sites.
+
+---
+
+## Filtering by host tags and labels
+
+Four optional variables narrow down which alerts the dashboard shows. They are evaluated
+server-side; nothing from the browser influences them.
+
+| Variable | Matches against | Logic |
+|---|---|---|
+| `CMK_TAGS_INCLUDE` | host tags (tag groups + aux tags) | every entry must match |
+| `CMK_TAGS_EXCLUDE` | host tags | any matching entry hides the service |
+| `CMK_LABELS_INCLUDE` | host labels **and** service labels | every entry must match |
+| `CMK_LABELS_EXCLUDE` | host labels **and** service labels | any matching entry hides the service |
+
+Entries are separated by commas. One entry may list alternatives with `|` (OR).
+
+| Syntax | Tags | Labels |
+|---|---|---|
+| `key:value` | tag group `key` has tag id `value` | label `key` has value `value` |
+| `key:*` | host has a tag in group `key` | label `key` exists |
+| `value` | tag id `value` in any group (aux tags like `snmp`) | label `key` exists, any value |
+
+Tag group and tag **IDs** are used (Setup → Hosts → Tags), not their display titles. Matching
+is case-sensitive.
+
+Examples:
+
+```env
+# Production hosts in Berlin or Hamburg, but no test systems and nothing owned by team "lab"
+CMK_TAGS_INCLUDE=criticality:prod, location:berlin|location:hamburg
+CMK_TAGS_EXCLUDE=criticality:test
+CMK_LABELS_EXCLUDE=team:lab
+
+# Everything for one customer label, except SNMP devices
+CMK_LABELS_INCLUDE=customer:acme
+CMK_TAGS_EXCLUDE=snmp
+```
+
+An invalid entry (e.g. `criticality:` or `:prod`) stops the app at startup with an error.
 
 ---
 
