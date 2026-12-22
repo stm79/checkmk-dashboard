@@ -204,6 +204,21 @@ sudo systemctl reload nginx
 
 ## Container (Podman / Docker)
 
+### Prebuilt image (this fork)
+
+Every push to `main` is tested and published as `ghcr.io/stm79/checkmk-dashboard:latest`
+(amd64 + arm64; each commit is also tagged with its short SHA). No build needed:
+
+```bash
+mkdir checkmk-dashboard && cd checkmk-dashboard
+curl -fsSLO https://raw.githubusercontent.com/stm79/checkmk-dashboard/main/docker-compose.yml
+curl -fsSL  https://raw.githubusercontent.com/stm79/checkmk-dashboard/main/.env.example -o .env
+chmod 600 .env && $EDITOR .env
+docker compose up -d          # update later: docker compose pull && docker compose up -d
+```
+
+To build it yourself instead, follow the steps below.
+
 The `Dockerfile` builds a self-contained image with all dependencies included. Podman and Docker use identical commands — just swap `podman` for `docker` or vice versa.
 
 > **Podman** is the recommended option. It runs rootless by default and has no daemon.

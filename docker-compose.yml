@@ -1,0 +1,10 @@
+# Run the prebuilt image:  docker compose up -d
+# Needs a .env next to this file (copy .env.example and fill it in).
+services:
+  checkmk-dashboard:
+    image: ghcr.io/stm79/checkmk-dashboard:latest
+    container_name: checkmk-dashboard
+    env_file: .env
+    ports:
+      - "9000:9000"
+    restart: unless-stopped
