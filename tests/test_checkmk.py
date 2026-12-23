@@ -290,3 +290,97 @@ def test_invalid_filter_raises(monkeypatch, raw):
     with pytest.raises(RuntimeError, match="CMK_TAGS_INCLUDE"):
         import checkmk  # noqa: F401
     sys.modules.pop("checkmk", None)
+
+
+# ---------------------------------------------------------------------------
+# Custom tiles
+# ---------------------------------------------------------------------------
+
+def _host(name, ok, tags=None, labels=None):
+    return {"extensions": {"name": name, "num_services_ok": ok,
+                           "tags": tags or {}, "labels": labels or {}}}
+
+
+@pytest.fixture
+def run_tiles(monkeypatch):
+    async def run(services, hosts, host_status=200, **env):
+        for var in _FILTER_VARS:
+            monkeypatch.setenv(var, "")
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        mod = _reload_checkmk(CMK_URL="http://mock", CMK_USER="u", CMK_SECRET="s", CMK_SITE="")
+
+        def handler(request):
+            if "/host/" in request.url.path:
+                return httpx2.Response(host_status, json={"value": hosts})
+            return httpx2.Response(200, json={"value": services})
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+            return await mod.get_problems(client)
+    yield run
+    sys.modules.pop("checkmk", None)
+
+
+VM, LX = {"env": "vmware", "city": "a"}, {"env": "linux", "city": "b"}
+TILE_SERVICES = [_svc("esx1", VM), _svc("esx1", VM, state=1), _svc("esx2", VM, state=3), _svc("lx1", LX)]
+TILE_HOSTS = [_host("esx1", 10, VM), _host("esx2", 5, VM), _host("lx1", 7, LX, {"os": "linux"})]
+
+
+@pytest.mark.anyio
+async def test_tiles_count_and_order(run_tiles):
+    result = await run_tiles(
+        TILE_SERVICES, TILE_HOSTS,
+        TILE_10_NAME="Linux", TILE_10_TAGS="env:linux",
+        TILE_2_NAME="VMware", TILE_2_TAGS="env:vmware",
+        TILE_3_NAME="", TILE_3_TAGS="",  # empty entries are skipped
+    )
+    assert result["tiles"] == [
+        {"name": "VMware", "critical": 1, "warning": 2, "ok": 15},
+        {"name": "Linux", "critical": 1, "warning": 0, "ok": 7},
+    ]
+
+
+@pytest.mark.anyio
+async def test_tiles_respect_global_filter(run_tiles):
+    result = await run_tiles(TILE_SERVICES, TILE_HOSTS, CMK_TAGS_INCLUDE="city:b",
+                             TILE_1_NAME="All", TILE_1_TAGS="env:*")
+    assert result["tiles"] == [{"name": "All", "critical": 1, "warning": 0, "ok": 7}]
+
+
+@pytest.mark.anyio
+async def test_tiles_by_host_label(run_tiles):
+    result = await run_tiles([_svc("lx1", LX, {"os": "linux"})], TILE_HOSTS,
+                             TILE_1_NAME="Linux", TILE_1_LABELS="os:linux")
+    assert result["tiles"] == [{"name": "Linux", "critical": 1, "warning": 0, "ok": 7}]
+
+
+@pytest.mark.anyio
+async def test_acknowledged_problems_not_counted_in_tiles(run_tiles):
+    svc = _svc("esx1", VM)
+    svc["extensions"].update(acknowledged=1, comments_with_extra_info=[[1, "u", "INC-1", 4, 0]])
+    result = await run_tiles([svc], TILE_HOSTS, TICKET_PATTERN="INC",
+                             TILE_1_NAME="VMware", TILE_1_TAGS="env:vmware")
+    assert len(result["acknowledged"]) == 1
+    assert result["tiles"] == [{"name": "VMware", "critical": 0, "warning": 0, "ok": 15}]
+
+
+@pytest.mark.anyio
+async def test_failed_host_query_keeps_problems(run_tiles):
+    result = await run_tiles(TILE_SERVICES, [], host_status=500,
+                             TILE_1_NAME="VMware", TILE_1_TAGS="env:vmware")
+    assert len(result["critical"]) == 2
+    assert result["tiles"] == [{"name": "VMware", "critical": 1, "warning": 2, "ok": None}]
+
+
+@pytest.mark.parametrize("env", [
+    {"TILE_1_NAME": "VMware"},
+    {"TILE_1_TAGS": "env:vmware"},
+    {"TILE_1_NAME": "VMware", "TILE_1_TAGS": "env:"},
+])
+def test_invalid_tile_raises(monkeypatch, env):
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    sys.modules.pop("checkmk", None)
+    with pytest.raises(RuntimeError, match="TILE_1_"):
+        import checkmk  # noqa: F401
+    sys.modules.pop("checkmk", None)

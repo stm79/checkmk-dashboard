@@ -21,6 +21,7 @@ For where the `.env` file lives and how to secure it, see the
 | `CMK_TAGS_EXCLUDE` | No | *(no filter)* | Hide services whose host has any of these host tags |
 | `CMK_LABELS_INCLUDE` | No | *(no filter)* | Only show services that have all of these host or service labels |
 | `CMK_LABELS_EXCLUDE` | No | *(no filter)* | Hide services that have any of these host or service labels |
+| `TILE_<n>_NAME`, `TILE_<n>_TAGS`, `TILE_<n>_LABELS` | No | *(no tiles)* | Extra summary tiles (see [custom tiles](#custom-summary-tiles)) |
 | `TICKET_PATTERN` | No | `INC` | Ticket prefix used to detect ticket numbers in acknowledgement comments (see [ticket filtering](#ticket-filtering)) |
 | `DASHBOARD_TITLE` | No | `Monitoring Dashboard` | Title shown in the navbar and browser tab |
 | `DASHBOARD_LOGO` | No | *(default icon)* | Filename of a logo in `static/` (e.g. `logo.svg`); empty uses the built-in icon (see [company logo](#adding-a-company-logo)) |
@@ -137,6 +138,31 @@ CMK_TAGS_EXCLUDE=snmp
 ```
 
 An invalid entry (e.g. `criticality:` or `:prod`) stops the app at startup with an error.
+
+---
+
+## Custom summary tiles
+
+Next to Critical / Warning / Acknowledged you can add any number of tiles, each showing the
+crit / warn / OK service counts for a group of hosts. Number them; they appear in that order:
+
+```env
+TILE_1_NAME=VMware
+TILE_1_TAGS=environment:vmware
+TILE_2_NAME=Linux in Berlin
+TILE_2_TAGS=location:berlin
+TILE_2_LABELS=cmk/os_family:linux
+```
+
+- `TILE_<n>_TAGS` and `TILE_<n>_LABELS` use the [filter syntax](#filtering-by-host-tags-and-labels)
+  above. If both are set, both must match. Only **host** labels are considered, not service labels.
+- The coloured edge shows the worst state: red, yellow or green. Grey means nothing was counted,
+  usually because no host matches the tag, or the OK count could not be fetched (shown as `–`).
+- Tiles only count hosts that also pass the `CMK_TAGS_*` / `CMK_LABELS_*` filters. If those filters
+  use service labels, the OK count is unreliable, because it is taken per host.
+- UNKNOWN counts as warning. Problems acknowledged with a ticket are not counted.
+
+A tile without a name or without a filter stops the app at startup with an error.
 
 ---
 

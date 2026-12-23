@@ -59,6 +59,7 @@ Everything else, briefly:
 | **Runs on Checkmk Community** | A pure presentation layer over the REST API — no commercial edition or license tier required. |
 | **Distributed-monitoring aware** | Filter to a single site, or show them all. |
 | **Tag & label filters** | Show only hosts with certain Checkmk host tags/labels, or hide some — e.g. `criticality:prod` but not `location:lab`. |
+| **Custom tiles** | Any number of extra crit / warn / OK tiles for host groups you define by tag or label, e.g. your VMware environment. |
 
 How alerts are sorted:
 
