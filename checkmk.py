@@ -398,6 +398,7 @@ def _categorise(problems: list[dict]) -> dict:
             "state":       ext.get("state", -1),          # 1=WARN, 2=CRIT, 3=UNKNOWN
             "last_change": ext.get("last_state_change", ""),
             "ticket":      _find_ticket(ack_comment),
+            "is_host":     bool(ext.get("is_host")),
         }
 
         if ext.get("acknowledged") and item["ticket"]:

@@ -505,6 +505,7 @@ async def test_problem_hosts_are_listed(run_tiles):
         "acknowledged": [("esx2", "Host DOWN")],
     }
     assert result["acknowledged"][0]["ticket"] == "INC-7"
+    assert [i["is_host"] for i in result["critical"]] == [True, True, False]
     assert "secret" not in str(result)
 
 

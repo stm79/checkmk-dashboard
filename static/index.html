@@ -44,6 +44,9 @@
       .col-host { width: 16%; } .col-service { width: 22%; }
       .col-ticket { width: 9rem; } .col-since { width: 8rem; }
     }
+    #summaryRow .host-down { background: #dc3545; border-color: #dc3545; animation: host-down 1.2s infinite; }
+    @keyframes host-down { 0%,100%{background:#dc3545} 50%{background:#5c1a21} }
+    #summaryRow .host-down, #summaryRow .host-down .text-muted { color: #fff !important; }
     .tile { border-top: 3px solid #6c757d; }
     .tile-crit { border-top-color: #dc3545; }
     .tile-warn { border-top-color: #ffc107; }
@@ -67,6 +70,12 @@
 
   <!-- Summary bar -->
   <div class="row g-2 mb-2" id="summaryRow">
+    <div class="col-auto">
+      <div class="card px-3 py-1 text-center" id="tileDown">
+        <div class="count" id="countDown">–</div>
+        <div class="text-muted small">Down</div>
+      </div>
+    </div>
     <div class="col-auto">
       <div class="card px-3 py-1 text-center">
         <div class="count text-danger" id="countCrit">–</div>
@@ -175,7 +184,7 @@ function renderTable(tbodyId, rows, cols) {
     </tr>`).join('');
 }
 
-// Custom tiles from TILE_<n>_* in .env, appended after the three fixed ones.
+// Custom tiles from TILE_<n>_* in .env, appended after the fixed ones.
 function renderTiles(tiles) {
   const row = document.getElementById('summaryRow');
   row.querySelectorAll('.tile-col').forEach(el => el.remove());
@@ -231,6 +240,10 @@ async function refresh() {
     if (!res.ok) throw new Error(res.status);
     const data = await res.json();
 
+    // Hosts that are DOWN are part of the critical list; unreachable ones are warnings.
+    const down = data.critical.filter(r => r.is_host).length;
+    document.getElementById('countDown').textContent = down;
+    document.getElementById('tileDown').classList.toggle('host-down', down > 0);
     document.getElementById('countCrit').textContent = data.critical.length;
     document.getElementById('countWarn').textContent = data.warning.length;
     document.getElementById('countAck').textContent  = data.acknowledged.length;

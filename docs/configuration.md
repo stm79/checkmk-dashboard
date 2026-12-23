@@ -57,6 +57,9 @@ Hosts appear above the services, with `Host DOWN` or `Host UNREACHABLE` in the s
 tag and label filters apply to them too, but a host only has host labels: with a **service** label in
 `CMK_LABELS_INCLUDE`, no hosts are shown.
 
+The **Down** tile counts the hosts that are DOWN and not acknowledged with a ticket. They are included
+in the Critical count as well. The whole tile blinks red while there is at least one.
+
 ### Pasting a full URL as a comment
 
 When acknowledging a service in Checkmk you can paste a full ticket URL as the comment:
@@ -149,7 +152,7 @@ An invalid entry (e.g. `criticality:` or `:prod`) stops the app at startup with 
 
 ## Custom summary tiles
 
-Next to Critical / Warning / Acknowledged you can add any number of tiles, each showing the
+Next to Down / Critical / Warning / Acknowledged you can add any number of tiles, each showing the
 crit / warn / OK service counts for a group of hosts. Number them; they appear in that order:
 
 ```env
