@@ -160,18 +160,18 @@ MOCK_SERVICES = [
 
 
 class MockTransport(httpx2.AsyncBaseTransport):
-    """Returns a canned JSON response for any request."""
+    """Returns a canned JSON response for service requests, and no hosts."""
 
     def __init__(self, payload: dict, status_code: int = 200):
         self._payload = payload
         self._status_code = status_code
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
-        import json
+        payload = {"value": []} if "/host/" in request.url.path else self._payload
         return httpx2.Response(
             self._status_code,
             headers={"Content-Type": "application/json"},
-            content=json.dumps(self._payload).encode(),
+            content=json.dumps(payload).encode(),
         )
 
 
@@ -310,7 +310,7 @@ def _host(name, ok, tags=None, labels=None):
 def run_tiles(monkeypatch):
     ok_queries = []
 
-    async def run(services, hosts, host_status=200, **env):
+    async def run(services, hosts, host_status=200, problem_hosts=(), problem_host_status=200, **env):
         for var in _FILTER_VARS:
             monkeypatch.setenv(var, "")
         for key, value in env.items():
@@ -318,6 +318,8 @@ def run_tiles(monkeypatch):
         mod = _reload_checkmk(CMK_URL="http://mock", CMK_USER="u", CMK_SECRET="s", CMK_SITE="")
 
         def handler(request):
+            if "/host/" in request.url.path and "query" in request.url.params:
+                return httpx2.Response(problem_host_status, json={"value": list(problem_hosts)})
             if "/host/" in request.url.path:
                 return httpx2.Response(host_status, json={"value": hosts})
             query = json.loads(request.url.params["query"])
@@ -471,3 +473,60 @@ async def test_failed_host_query_does_not_blank_service_tiles(run_tiles):
                              TILE_1_NAME="Hosts", TILE_1_HOSTS="win1",
                              TILE_2_NAME="CPU", TILE_2_SERVICES="CPU")
     assert [t["ok"] for t in result["tiles"]] == [None, 1]
+
+
+# ---------------------------------------------------------------------------
+# Hosts that are not UP
+# ---------------------------------------------------------------------------
+
+def _down(name, state=1, tags=None, labels=None, ack=None):
+    return {"extensions": {
+        "name": name, "state": state, "plugin_output": "no ping", "last_state_change": 0,
+        "acknowledged": 1 if ack else 0,
+        "comments_with_extra_info": [[1, "u", ack, 4, 0]] if ack else [],
+        "tags": tags or {}, "labels": labels or {},
+    }}
+
+
+def _rows(result):
+    return {k: [(i["host"], i["service"]) for i in result[k]] for k in ("critical", "warning", "acknowledged")}
+
+
+@pytest.mark.anyio
+async def test_problem_hosts_are_listed(run_tiles):
+    result = await run_tiles(
+        [_svc("lx1", LX)], [], TICKET_PATTERN="INC",
+        problem_hosts=[_down("esx1"), _down("sw1", state=2), _down("esx2", ack="INC-7 secret"),
+                       _down("esx3", ack="no ticket")],
+    )
+    assert _rows(result) == {
+        "critical": [("esx1", "Host DOWN"), ("esx3", "Host DOWN"), ("lx1", "svc")],  # hosts first
+        "warning": [("sw1", "Host UNREACHABLE")],
+        "acknowledged": [("esx2", "Host DOWN")],
+    }
+    assert result["acknowledged"][0]["ticket"] == "INC-7"
+    assert "secret" not in str(result)
+
+
+@pytest.mark.anyio
+async def test_problem_hosts_respect_filters(run_tiles):
+    result = await run_tiles([], [], CMK_TAGS_INCLUDE="env:vmware", CMK_LABELS_EXCLUDE="team:lab",
+                             problem_hosts=[_down("esx1", tags=VM), _down("lx1", tags=LX),
+                                            _down("esx2", tags=VM, labels={"team": "lab"})])
+    assert _rows(result)["critical"] == [("esx1", "Host DOWN")]
+
+
+@pytest.mark.anyio
+async def test_problem_hosts_in_tiles(run_tiles):
+    result = await run_tiles(
+        [], TILE_HOSTS, problem_hosts=[_down("esx1", tags=VM), _down("esx2", state=2, tags=VM)],
+        TILE_1_NAME="VMware", TILE_1_TAGS="env:vmware",
+        TILE_2_NAME="Services", TILE_2_TAGS="env:vmware", TILE_2_SERVICES="*",
+    )
+    assert [(t["critical"], t["warning"]) for t in result["tiles"]] == [(1, 1), (0, 0)]
+
+
+@pytest.mark.anyio
+async def test_failed_problem_host_query_is_an_error(run_tiles):
+    with pytest.raises(httpx2.HTTPStatusError):
+        await run_tiles([], [], problem_host_status=500)

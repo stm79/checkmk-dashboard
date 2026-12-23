@@ -167,6 +167,10 @@ def _parse_tiles(env) -> list[dict]:
 TILES = _parse_tiles(os.environ)
 
 
+def _selects_services(tile: dict) -> bool:
+    return bool(tile["services"] or tile["service_labels"])
+
+
 def _name_matches(patterns: list[str], name) -> bool:
     return not patterns or any(_glob(p, str(name or "").lower()) for p in patterns)
 
@@ -289,7 +293,7 @@ async def _count_ok_services(client: httpx2.AsyncClient, tiles: list[dict]) -> l
 
 async def _get_ok_counts(client: httpx2.AsyncClient) -> list[int | None]:
     """OK count per tile. A failure only blanks these counts, the problem lists stay usable."""
-    by_service = [i for i, t in enumerate(TILES) if t["services"] or t["service_labels"]]
+    by_service = [i for i, t in enumerate(TILES) if _selects_services(t)]
     by_host = [i for i in range(len(TILES)) if i not in by_service]
     jobs = [
         (indexes, count(client, [TILES[i] for i in indexes]))
@@ -309,14 +313,55 @@ async def _get_ok_counts(client: httpx2.AsyncClient) -> list[int | None]:
 
 
 async def get_problems(client: httpx2.AsyncClient) -> dict:
-    ok_counts, result = await asyncio.gather(_get_ok_counts(client), _get_problem_services(client))
+    # A failed host query is not hidden: a missing "host down" must not look like all clear.
+    ok_counts, hosts, services = await asyncio.gather(
+        _get_ok_counts(client), _get_problem_hosts(client), _get_problem_services(client),
+    )
+    result = _categorise(hosts + services)
     for tile, ok in zip(result["tiles"], ok_counts):
         tile["ok"] = ok
     return result
 
 
-async def _get_problem_services(client: httpx2.AsyncClient) -> dict:
-    services = await _fetch(
+# Host state → (service state it is shown as, text for the service column).
+# Unreachable hosts are usually the consequence of another host being down.
+_HOST_STATES = {1: (2, "Host DOWN"), 2: (1, "Host UNREACHABLE")}
+
+
+async def _get_problem_hosts(client: httpx2.AsyncClient) -> list[dict]:
+    """Hosts that are not UP, in the same shape as services."""
+    hosts = await _fetch(
+        client, "host",
+        [
+            "name",
+            "state",
+            "plugin_output",
+            "acknowledged",
+            "comments_with_extra_info",
+            "last_state_change",
+            "tags",
+            "labels",
+        ],
+        '{"op": ">=", "left": "state", "right": "1"}',
+    )
+    result = []
+    for host in hosts:
+        state, text = _HOST_STATES.get(host.get("state"), (1, "Host state unknown"))
+        result.append({
+            **host,
+            "is_host":     True,
+            "host_name":   host.get("name", ""),
+            "description": text,
+            "state":       state,
+            "host_tags":   host.get("tags"),
+            "host_labels": host.get("labels"),
+            "labels":      {},
+        })
+    return result
+
+
+async def _get_problem_services(client: httpx2.AsyncClient) -> list[dict]:
+    return await _fetch(
         client, "service",
         [
             "host_name",
@@ -333,10 +378,13 @@ async def _get_problem_services(client: httpx2.AsyncClient) -> dict:
         '{"op": ">=", "left": "state", "right": "1"}',
     )
 
+
+def _categorise(problems: list[dict]) -> dict:
+    """Sort problem hosts and services into the three lists and count them per tile."""
     critical, warning, acknowledged = [], [], []
     tiles = [{"name": t["name"], "critical": 0, "warning": 0, "ok": None} for t in TILES]
 
-    for ext in services:
+    for ext in problems:
         # The acknowledgement text stays server-side: it can hold internal notes,
         # and this page is meant to be shown to clients. Only the ticket number goes out.
         ack_comment = " ".join(
@@ -364,6 +412,8 @@ async def _get_problem_services(client: httpx2.AsyncClient) -> dict:
         # Checked separately: a tile may count services the lists exclude.
         if severity:
             for counts, tile in zip(tiles, TILES):
+                if ext.get("is_host") and _selects_services(tile):
+                    continue
                 if _tile_matches(tile, ext):
                     counts[severity] += 1
 

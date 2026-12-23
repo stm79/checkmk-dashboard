@@ -42,16 +42,20 @@ For where the `.env` file lives and how to secure it, see the
 
 ### Alert categorisation
 
-Every non-OK service is placed in one of three categories:
+Every non-OK service and every host that is not UP is placed in one of three categories:
 
 | Category | Condition |
 |---|---|
-| **Critical** | State = CRIT (2), not acknowledged with a ticket |
-| **Warning** | State = WARN (1) or UNKNOWN (3), not acknowledged with a ticket |
+| **Critical** | Service CRIT (2) or host DOWN, not acknowledged with a ticket |
+| **Warning** | Service WARN (1) or UNKNOWN (3), or host UNREACHABLE, not acknowledged with a ticket |
 | **Acknowledged** | Acknowledged **and** the comment contains a ticket number (`TICKET_PATTERN` followed by digits) |
 
 A service only appears under **Acknowledged** if it has both an acknowledgement *and* a comment
 containing a ticket number matching the configured `TICKET_PATTERN`.
+
+Hosts appear above the services, with `Host DOWN` or `Host UNREACHABLE` in the service column. The
+tag and label filters apply to them too, but a host only has host labels: with a **service** label in
+`CMK_LABELS_INCLUDE`, no hosts are shown.
 
 ### Pasting a full URL as a comment
 
@@ -171,6 +175,8 @@ TILE_3_HOSTS=firewall01, switch-core*
 - In host and service names `*` stands for any characters, and case does not matter.
 - The coloured edge shows the worst state: red, yellow or green. Grey means nothing was counted,
   usually because nothing matches, or the OK count could not be fetched (shown as `–`).
+- A host that is DOWN counts as crit, UNREACHABLE as warn, except in tiles with `SERVICES` or
+  `SERVICE_LABELS`.
 - UNKNOWN counts as warning. Problems acknowledged with a ticket are not counted.
 - The `CMK_TAGS_*` / `CMK_LABELS_*` filters apply to tiles too. If those filters use service labels,
   the OK count of tiles without `SERVICES` or `SERVICE_LABELS` ignores that, because it is taken per host.

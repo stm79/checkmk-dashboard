@@ -65,8 +65,8 @@ How alerts are sorted:
 
 | Bucket | Condition |
 |---|---|
-| **Critical** | state = CRIT (2), not acknowledged with a ticket |
-| **Warning** | state = WARN (1) or UNKNOWN (3), not acknowledged with a ticket |
+| **Critical** | service CRIT (2) or host DOWN, not acknowledged with a ticket |
+| **Warning** | service WARN (1) or UNKNOWN (3), or host UNREACHABLE, not acknowledged with a ticket |
 | **Acknowledged** | acknowledged in Checkmk **and** the comment carries a ticket match |
 
 ## Screenshots
