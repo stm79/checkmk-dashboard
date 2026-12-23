@@ -29,6 +29,7 @@ _TICKET_RE = re.compile(
 #   key:*       tag group / label key present, any value
 #   value       tags: this tag id in any group (also aux tags like "snmp")
 #               labels: this label key present, any value
+# "*" in a value stands for any characters, e.g. key:vmware* or vmware*.
 # INCLUDE: every term must match (AND). EXCLUDE: any matching term drops the service.
 # Labels are matched against host labels and service labels together.
 
@@ -65,12 +66,15 @@ def _as_dict(value) -> dict[str, str]:
     return {}
 
 
+def _glob(pattern: str, text: str) -> bool:
+    """Exact match, except that "*" in the pattern stands for any characters."""
+    return re.fullmatch(".*".join(map(re.escape, pattern.split("*"))), text, re.DOTALL) is not None
+
+
 def _alt_matches(key: str, value: str | None, mapping: dict[str, str], bare_is_value: bool) -> bool:
     if value is None:
-        return key in mapping.values() if bare_is_value else key in mapping
-    if value == "*":
-        return key in mapping
-    return mapping.get(key) == value
+        return any(_glob(key, s) for s in (mapping.values() if bare_is_value else mapping))
+    return key in mapping and _glob(value, mapping[key])
 
 
 def _term_matches(term, mappings: list[dict[str, str]], bare_is_value: bool) -> bool:
@@ -97,10 +101,12 @@ def _passes_filters(ext: dict) -> bool:
 
 # --- Custom summary tiles ---------------------------------------------------
 #
-# TILE_<n>_NAME plus TILE_<n>_TAGS and/or TILE_<n>_LABELS define one tile each.
-# Filter syntax as above. Tiles are ordered by <n>; gaps are fine.
+# TILE_<n>_NAME plus at least one of TILE_<n>_HOSTS, TILE_<n>_TAGS and
+# TILE_<n>_LABELS define one tile each; if several are set, all must match.
+# HOSTS is a list of host names (any of them, "*" allowed, case-insensitive);
+# TAGS and LABELS use the filter syntax above. Tiles are ordered by <n>; gaps are fine.
 
-_TILE_VAR_RE = re.compile(r"TILE_(\d+)_(NAME|TAGS|LABELS)")
+_TILE_VAR_RE = re.compile(r"TILE_(\d+)_(NAME|HOSTS|TAGS|LABELS)")
 
 
 def _parse_tiles(env) -> list[dict]:
@@ -110,13 +116,14 @@ def _parse_tiles(env) -> list[dict]:
         name = env.get(f"TILE_{n}_NAME", "").strip()
         tags = _parse_filter(env.get(f"TILE_{n}_TAGS"), f"TILE_{n}_TAGS")
         labels = _parse_filter(env.get(f"TILE_{n}_LABELS"), f"TILE_{n}_LABELS")
-        if not name and not tags and not labels:
+        hosts = [h.strip().lower() for h in re.split(r"[,|]", env.get(f"TILE_{n}_HOSTS", "")) if h.strip()]
+        if not (name or hosts or tags or labels):
             continue
         if not name:
             raise RuntimeError(f"TILE_{n}_NAME is missing.")
-        if not tags and not labels:
-            raise RuntimeError(f"Tile {name!r} needs TILE_{n}_TAGS or TILE_{n}_LABELS.")
-        tiles.append({"name": name, "tags": tags, "labels": labels})
+        if not (hosts or tags or labels):
+            raise RuntimeError(f"Tile {name!r} needs TILE_{n}_HOSTS, TILE_{n}_TAGS or TILE_{n}_LABELS.")
+        tiles.append({"name": name, "hosts": hosts, "tags": tags, "labels": labels})
     return tiles
 
 
@@ -124,10 +131,12 @@ TILES = _parse_tiles(os.environ)
 
 
 def _tile_matches(tile: dict, ext: dict) -> bool:
-    """Match on host tags and host labels only, so problem and OK counts agree."""
+    """Match on host name, host tags and host labels only, so problem and OK counts agree."""
     tags, labels = [_as_dict(ext.get("host_tags"))], [_as_dict(ext.get("host_labels"))]
+    host = str(ext.get("host_name", "")).lower()
     return (
-        all(_term_matches(t, tags, True) for t in tile["tags"])
+        (not tile["hosts"] or any(_glob(h, host) for h in tile["hosts"]))
+        and all(_term_matches(t, tags, True) for t in tile["tags"])
         and all(_term_matches(t, labels, False) for t in tile["labels"])
     )
 
@@ -180,7 +189,11 @@ async def _get_ok_counts(client: httpx2.AsyncClient) -> list[int | None]:
         counts = [0] * len(TILES)
         for host in resp.json().get("value", []):
             raw = host.get("extensions", {})
-            ext = {"host_tags": raw.get("tags"), "host_labels": raw.get("labels")}
+            ext = {
+                "host_name": raw.get("name", ""),
+                "host_tags": raw.get("tags"),
+                "host_labels": raw.get("labels"),
+            }
             if not _passes_filters(ext):
                 continue
             for i, tile in enumerate(TILES):

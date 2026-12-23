@@ -270,6 +270,10 @@ def filtered(monkeypatch):
     ({"CMK_TAGS_INCLUDE": "criticality:prod, location:berlin"}, {"prod-ber"}),
     ({"CMK_TAGS_INCLUDE": "location:berlin|location:hamburg"}, {"prod-ber", "prod-ham", "test-ber"}),
     ({"CMK_TAGS_INCLUDE": "location:*"}, {"prod-ber", "prod-ham", "test-ber"}),
+    ({"CMK_TAGS_INCLUDE": "location:ber*"}, {"prod-ber", "test-ber"}),
+    ({"CMK_TAGS_INCLUDE": "ham*"}, {"prod-ham"}),
+    ({"CMK_LABELS_INCLUDE": "cmk/*"}, {"test-ber"}),
+    ({"CMK_TAGS_INCLUDE": "location:ber"}, set()),           # no "*" = exact
     ({"CMK_TAGS_INCLUDE": "snmp"}, {"prod-ham"}),            # bare = tag id
     ({"CMK_TAGS_INCLUDE": "prod", "CMK_TAGS_EXCLUDE": "berlin"}, {"prod-ham", "legacy"}),
     ({"CMK_TAGS_EXCLUDE": "criticality:test,snmp"}, {"prod-ber", "legacy"}),
@@ -355,6 +359,19 @@ async def test_tiles_by_host_label(run_tiles):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("env, expected", [
+    ({"TILE_1_HOSTS": "esx1"}, (1, 1, 10)),
+    ({"TILE_1_HOSTS": "ESX2, lx1"}, (1, 1, 12)),
+    ({"TILE_1_HOSTS": "esx*"}, (1, 2, 15)),
+    ({"TILE_1_HOSTS": "esx"}, (0, 0, 0)),
+    ({"TILE_1_HOSTS": "esx1,lx1", "TILE_1_TAGS": "env:vm*"}, (1, 1, 10)),
+])
+async def test_tiles_by_host_name(run_tiles, env, expected):
+    tile, = (await run_tiles(TILE_SERVICES, TILE_HOSTS, TILE_1_NAME="T", **env))["tiles"]
+    assert (tile["critical"], tile["warning"], tile["ok"]) == expected
+
+
+@pytest.mark.anyio
 async def test_acknowledged_problems_not_counted_in_tiles(run_tiles):
     svc = _svc("esx1", VM)
     svc["extensions"].update(acknowledged=1, comments_with_extra_info=[[1, "u", "INC-1", 4, 0]])
@@ -375,6 +392,7 @@ async def test_failed_host_query_keeps_problems(run_tiles):
 @pytest.mark.parametrize("env", [
     {"TILE_1_NAME": "VMware"},
     {"TILE_1_TAGS": "env:vmware"},
+    {"TILE_1_HOSTS": "esx1"},
     {"TILE_1_NAME": "VMware", "TILE_1_TAGS": "env:"},
 ])
 def test_invalid_tile_raises(monkeypatch, env):
