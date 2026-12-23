@@ -21,7 +21,7 @@ For where the `.env` file lives and how to secure it, see the
 | `CMK_TAGS_EXCLUDE` | No | *(no filter)* | Hide services whose host has any of these host tags |
 | `CMK_LABELS_INCLUDE` | No | *(no filter)* | Only show services that have all of these host or service labels |
 | `CMK_LABELS_EXCLUDE` | No | *(no filter)* | Hide services that have any of these host or service labels |
-| `TILE_<n>_NAME`, `TILE_<n>_HOSTS`, `TILE_<n>_TAGS`, `TILE_<n>_LABELS` | No | *(no tiles)* | Extra summary tiles (see [custom tiles](#custom-summary-tiles)) |
+| `TILE_<n>_NAME`, `TILE_<n>_HOSTS`, … | No | *(no tiles)* | Extra summary tiles (see [custom tiles](#custom-summary-tiles)) |
 | `TICKET_PATTERN` | No | `INC` | Ticket prefix used to detect ticket numbers in acknowledgement comments (see [ticket filtering](#ticket-filtering)) |
 | `DASHBOARD_TITLE` | No | `Monitoring Dashboard` | Title shown in the navbar and browser tab |
 | `DASHBOARD_LOGO` | No | *(default icon)* | Filename of a logo in `static/` (e.g. `logo.svg`); empty uses the built-in icon (see [company logo](#adding-a-company-logo)) |
@@ -158,18 +158,40 @@ TILE_3_NAME=Core network
 TILE_3_HOSTS=firewall01, switch-core*
 ```
 
-- `TILE_<n>_HOSTS` lists one or more host names, separated by commas; any of them counts. `*` stands
-  for any characters, and case does not matter. Use the host name from Checkmk, not the alias.
+| Variable | Selects |
+|---|---|
+| `TILE_<n>_HOSTS` | host names (as in Checkmk, not the alias), comma-separated, any of them |
+| `TILE_<n>_SERVICES` | service names, comma-separated, any of them |
+| `TILE_<n>_TAGS` | host tags, [filter syntax](#filtering-by-host-tags-and-labels) above |
+| `TILE_<n>_LABELS` | **host** labels, filter syntax above |
+| `TILE_<n>_SERVICE_LABELS` | **service** labels, filter syntax above |
+| `TILE_<n>_IGNORE_EXCLUDE` | not a selector: exclude entries that do not apply to this tile, see below |
 
-- `TILE_<n>_TAGS` and `TILE_<n>_LABELS` use the [filter syntax](#filtering-by-host-tags-and-labels)
-  above. If a tile sets several of hosts, tags and labels, all must match. Only **host** labels are considered, not service labels.
+- A tile needs at least one selector. If it sets several, all must match.
+- In host and service names `*` stands for any characters, and case does not matter.
 - The coloured edge shows the worst state: red, yellow or green. Grey means nothing was counted,
-  usually because no host matches, or the OK count could not be fetched (shown as `–`).
-- Tiles only count hosts that also pass the `CMK_TAGS_*` / `CMK_LABELS_*` filters. If those filters
-  use service labels, the OK count is unreliable, because it is taken per host.
+  usually because nothing matches, or the OK count could not be fetched (shown as `–`).
 - UNKNOWN counts as warning. Problems acknowledged with a ticket are not counted.
+- The `CMK_TAGS_*` / `CMK_LABELS_*` filters apply to tiles too. If those filters use service labels,
+  the OK count of tiles without `SERVICES` or `SERVICE_LABELS` ignores that, because it is taken per host.
 
-A tile without a name or without a filter stops the app at startup with an error.
+### Counting excluded services in a tile
+
+To keep something out of the main lists but still count it in a tile, name the exclude entry in
+`TILE_<n>_IGNORE_EXCLUDE`. All other excludes keep applying to the tile:
+
+```env
+CMK_LABELS_EXCLUDE=type:updates, team:lab
+
+TILE_4_NAME=Windows updates
+TILE_4_SERVICE_LABELS=type:updates
+TILE_4_IGNORE_EXCLUDE=type:updates
+```
+
+Write the entry exactly as in `CMK_TAGS_EXCLUDE` / `CMK_LABELS_EXCLUDE`; an entry that is not there
+stops the app at startup, so typos do not go unnoticed. Separate several entries with commas.
+
+A tile without a name or without a selector stops the app at startup with an error.
 
 ---
 

@@ -4,6 +4,7 @@ All HTTP calls are intercepted with a mock httpx2 transport.
 """
 
 import importlib
+import json
 import os
 import sys
 import pytest
@@ -228,9 +229,9 @@ async def test_get_problems_raises_on_http_error(monkeypatch):
 _FILTER_VARS = ("CMK_TAGS_INCLUDE", "CMK_TAGS_EXCLUDE", "CMK_LABELS_INCLUDE", "CMK_LABELS_EXCLUDE")
 
 
-def _svc(host, tags=None, host_labels=None, labels=None, state=2):
+def _svc(host, tags=None, host_labels=None, labels=None, state=2, name="svc"):
     return {"extensions": {
-        "host_name": host, "description": "svc", "state": state,
+        "host_name": host, "description": name, "state": state,
         "plugin_output": "", "acknowledged": 0, "comments_with_extra_info": [],
         "last_state_change": "", "host_tags": tags or {},
         "host_labels": host_labels or {}, "labels": labels or {},
@@ -307,6 +308,8 @@ def _host(name, ok, tags=None, labels=None):
 
 @pytest.fixture
 def run_tiles(monkeypatch):
+    ok_queries = []
+
     async def run(services, hosts, host_status=200, **env):
         for var in _FILTER_VARS:
             monkeypatch.setenv(var, "")
@@ -317,10 +320,17 @@ def run_tiles(monkeypatch):
         def handler(request):
             if "/host/" in request.url.path:
                 return httpx2.Response(host_status, json={"value": hosts})
-            return httpx2.Response(200, json={"value": services})
+            query = json.loads(request.url.params["query"])
+            if query["op"] == "and":  # OK services of all service tiles
+                ok_queries.append(query["expr"])
+                wanted = [s for s in services if s["extensions"]["state"] == 0]
+            else:
+                wanted = [s for s in services if s["extensions"]["state"] > 0]
+            return httpx2.Response(200, json={"value": wanted})
 
         async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
             return await mod.get_problems(client)
+    run.ok_queries = ok_queries
     yield run
     sys.modules.pop("checkmk", None)
 
@@ -394,6 +404,8 @@ async def test_failed_host_query_keeps_problems(run_tiles):
     {"TILE_1_TAGS": "env:vmware"},
     {"TILE_1_HOSTS": "esx1"},
     {"TILE_1_NAME": "VMware", "TILE_1_TAGS": "env:"},
+    {"TILE_1_IGNORE_EXCLUDE": "a:b"},
+    {"TILE_1_NAME": "VMware", "TILE_1_TAGS": "env:vmware", "TILE_1_IGNORE_EXCLUDE": "typo:x"},
 ])
 def test_invalid_tile_raises(monkeypatch, env):
     for key, value in env.items():
@@ -402,3 +414,60 @@ def test_invalid_tile_raises(monkeypatch, env):
     with pytest.raises(RuntimeError, match="TILE_1_"):
         import checkmk  # noqa: F401
     sys.modules.pop("checkmk", None)
+
+
+UPD = {"type": "updates"}
+UPDATE_SERVICES = [
+    _svc("win1", labels=UPD, state=1, name="Windows Updates"),
+    _svc("win2", labels=UPD, state=0, name="Windows Updates"),
+    _svc("lab1", labels={**UPD, "team": "lab"}, state=2, name="Windows Updates"),
+    _svc("win1", state=2, name="CPU"),
+    _svc("win2", state=0, name="CPU"),
+]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("env, expected", [
+    # Excluded globally, and the tile does not lift it
+    ({"TILE_1_SERVICE_LABELS": "type:updates"}, (0, 0, 0)),
+    # Only the named exclude is lifted: team:lab stays hidden
+    ({"TILE_1_SERVICE_LABELS": "type:updates", "TILE_1_IGNORE_EXCLUDE": "type:updates"}, (0, 1, 1)),
+    ({"TILE_1_SERVICES": "windows up*", "TILE_1_IGNORE_EXCLUDE": "type:updates"}, (0, 1, 1)),
+    ({"TILE_1_SERVICES": "windows up*", "TILE_1_IGNORE_EXCLUDE": "type:updates, team:lab"}, (1, 1, 1)),
+    ({"TILE_1_SERVICES": "cpu", "TILE_1_HOSTS": "win*"}, (1, 0, 1)),
+])
+@pytest.mark.parametrize("exclude", ["type:updates, team:lab", "type:updates|team:lab"])
+async def test_tile_ignores_named_excludes(run_tiles, exclude, env, expected):
+    result = await run_tiles(UPDATE_SERVICES, [], CMK_LABELS_EXCLUDE=exclude, TILE_1_NAME="T", **env)
+    # The main lists never show the excluded services
+    assert [(i["host"], i["service"]) for i in result["critical"]] == [("win1", "CPU")]
+    assert result["warning"] == []
+    tile, = result["tiles"]
+    assert (tile["critical"], tile["warning"], tile["ok"]) == expected
+
+
+@pytest.mark.anyio
+async def test_ok_service_query(run_tiles):
+    await run_tiles([], [], TILE_1_NAME="T", TILE_1_SERVICES="Windows Up*",
+                    TILE_1_SERVICE_LABELS="type:updates|type:sec*|patch, x*",
+                    TILE_2_NAME="U", TILE_2_SERVICE_LABELS="x*")
+    (state, tiles), = run_tiles.ok_queries  # one request for all tiles
+    assert state == {"op": "=", "left": "state", "right": "0"}
+    first, second = tiles["expr"]
+    assert first["expr"] == [
+        {"op": "or", "expr": [{"op": "~~", "left": "description", "right": "^windows\\ up.*$"}]},
+        {"op": "or", "expr": [
+            {"op": "=", "left": "labels", "right": "'type' 'updates'"},
+            {"op": "~", "left": "labels", "right": "'type' '^sec.*$'"},
+            {"op": "~", "left": "labels", "right": "'patch' '.'"},
+        ]},
+    ]
+    assert second["expr"] == [{"op": ">=", "left": "state", "right": "0"}]  # not expressible: match all
+
+
+@pytest.mark.anyio
+async def test_failed_host_query_does_not_blank_service_tiles(run_tiles):
+    result = await run_tiles(UPDATE_SERVICES, [], host_status=500,
+                             TILE_1_NAME="Hosts", TILE_1_HOSTS="win1",
+                             TILE_2_NAME="CPU", TILE_2_SERVICES="CPU")
+    assert [t["ok"] for t in result["tiles"]] == [None, 1]

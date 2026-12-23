@@ -1,5 +1,6 @@
 import asyncio
 import httpx2
+import json
 import logging
 import os
 import re
@@ -85,12 +86,12 @@ def _term_matches(term, mappings: list[dict[str, str]], bare_is_value: bool) -> 
     )
 
 
-def _passes_filters(ext: dict) -> bool:
+def _passes_filters(ext: dict, tags_exclude=TAGS_EXCLUDE, labels_exclude=LABELS_EXCLUDE) -> bool:
     tags   = [_as_dict(ext.get("host_tags"))]
     labels = [_as_dict(ext.get("host_labels")), _as_dict(ext.get("labels"))]
     for mappings, include, exclude, bare_is_value in (
-        (tags,   TAGS_INCLUDE,   TAGS_EXCLUDE,   True),
-        (labels, LABELS_INCLUDE, LABELS_EXCLUDE, False),
+        (tags,   TAGS_INCLUDE,   tags_exclude,   True),
+        (labels, LABELS_INCLUDE, labels_exclude, False),
     ):
         if not all(_term_matches(t, mappings, bare_is_value) for t in include):
             return False
@@ -101,44 +102,114 @@ def _passes_filters(ext: dict) -> bool:
 
 # --- Custom summary tiles ---------------------------------------------------
 #
-# TILE_<n>_NAME plus at least one of TILE_<n>_HOSTS, TILE_<n>_TAGS and
-# TILE_<n>_LABELS define one tile each; if several are set, all must match.
-# HOSTS is a list of host names (any of them, "*" allowed, case-insensitive);
-# TAGS and LABELS use the filter syntax above. Tiles are ordered by <n>; gaps are fine.
+# TILE_<n>_NAME plus at least one selector define a tile; if several selectors
+# are set, all must match. Tiles are ordered by <n>; gaps are fine.
+#   HOSTS, SERVICES               names (any of them, "*" allowed, case-insensitive)
+#   TAGS, LABELS, SERVICE_LABELS  filter syntax above; LABELS means host labels
+# The global CMK_* filters apply to tiles too. TILE_<n>_IGNORE_EXCLUDE lists the
+# CMK_*_EXCLUDE entries that do not apply to this tile.
 
-_TILE_VAR_RE = re.compile(r"TILE_(\d+)_(NAME|HOSTS|TAGS|LABELS)")
+_TILE_VAR_RE = re.compile(r"TILE_(\d+)_(NAME|HOSTS|SERVICES|TAGS|LABELS|SERVICE_LABELS|IGNORE_EXCLUDE)")
+
+
+def _parse_names(raw: str | None) -> list[str]:
+    return [n.strip().lower() for n in re.split(r"[,|]", raw or "") if n.strip()]
+
+
+def _without(terms, ignored):
+    """Drop the ignored alternatives from exclude terms."""
+    remaining = ([alt for alt in term if alt not in ignored] for term in terms)
+    return [term for term in remaining if term]
 
 
 def _parse_tiles(env) -> list[dict]:
     numbers = {int(m.group(1)): m.group(1) for m in map(_TILE_VAR_RE.fullmatch, env) if m}
     tiles = []
     for _, n in sorted(numbers.items()):
+        def filter_var(suffix):
+            return _parse_filter(env.get(f"TILE_{n}_{suffix}"), f"TILE_{n}_{suffix}")
+
         name = env.get(f"TILE_{n}_NAME", "").strip()
-        tags = _parse_filter(env.get(f"TILE_{n}_TAGS"), f"TILE_{n}_TAGS")
-        labels = _parse_filter(env.get(f"TILE_{n}_LABELS"), f"TILE_{n}_LABELS")
-        hosts = [h.strip().lower() for h in re.split(r"[,|]", env.get(f"TILE_{n}_HOSTS", "")) if h.strip()]
-        if not (name or hosts or tags or labels):
+        selectors = {
+            "hosts":          _parse_names(env.get(f"TILE_{n}_HOSTS")),
+            "services":       _parse_names(env.get(f"TILE_{n}_SERVICES")),
+            "tags":           filter_var("TAGS"),
+            "labels":         filter_var("LABELS"),
+            "service_labels": filter_var("SERVICE_LABELS"),
+        }
+        ignored = [alt for term in filter_var("IGNORE_EXCLUDE") for alt in term]
+        if not (name or ignored or any(selectors.values())):
             continue
         if not name:
             raise RuntimeError(f"TILE_{n}_NAME is missing.")
-        if not (hosts or tags or labels):
-            raise RuntimeError(f"Tile {name!r} needs TILE_{n}_HOSTS, TILE_{n}_TAGS or TILE_{n}_LABELS.")
-        tiles.append({"name": name, "hosts": hosts, "tags": tags, "labels": labels})
+        if not any(selectors.values()):
+            raise RuntimeError(
+                f"Tile {name!r} needs TILE_{n}_HOSTS, TILE_{n}_SERVICES, TILE_{n}_TAGS, "
+                f"TILE_{n}_LABELS or TILE_{n}_SERVICE_LABELS."
+            )
+        known = [alt for term in TAGS_EXCLUDE + LABELS_EXCLUDE for alt in term]
+        for key, value in ignored:
+            if (key, value) not in known:
+                entry = key if value is None else f"{key}:{value}"
+                raise RuntimeError(
+                    f"TILE_{n}_IGNORE_EXCLUDE: {entry!r} is not an entry of "
+                    "CMK_TAGS_EXCLUDE or CMK_LABELS_EXCLUDE."
+                )
+        tiles.append({
+            "name": name,
+            **selectors,
+            "tags_exclude":   _without(TAGS_EXCLUDE, ignored),
+            "labels_exclude": _without(LABELS_EXCLUDE, ignored),
+        })
     return tiles
 
 
 TILES = _parse_tiles(os.environ)
 
 
+def _name_matches(patterns: list[str], name) -> bool:
+    return not patterns or any(_glob(p, str(name or "").lower()) for p in patterns)
+
+
 def _tile_matches(tile: dict, ext: dict) -> bool:
-    """Match on host name, host tags and host labels only, so problem and OK counts agree."""
-    tags, labels = [_as_dict(ext.get("host_tags"))], [_as_dict(ext.get("host_labels"))]
-    host = str(ext.get("host_name", "")).lower()
+    """Whether a service (or a host, for tiles without service selectors) counts for the tile."""
     return (
-        (not tile["hosts"] or any(_glob(h, host) for h in tile["hosts"]))
-        and all(_term_matches(t, tags, True) for t in tile["tags"])
-        and all(_term_matches(t, labels, False) for t in tile["labels"])
+        _passes_filters(ext, tile["tags_exclude"], tile["labels_exclude"])
+        and _name_matches(tile["hosts"], ext.get("host_name"))
+        and _name_matches(tile["services"], ext.get("description"))
+        and all(_term_matches(t, [_as_dict(ext.get("host_tags"))], True) for t in tile["tags"])
+        and all(_term_matches(t, [_as_dict(ext.get("host_labels"))], False) for t in tile["labels"])
+        and all(_term_matches(t, [_as_dict(ext.get("labels"))], False) for t in tile["service_labels"])
     )
+
+
+def _glob_regex(pattern: str) -> str:
+    return "^" + ".*".join(map(re.escape, pattern.split("*"))) + "$"
+
+
+def _tile_query(tile: dict) -> dict:
+    """Checkmk query expression for the services of a tile with service selectors.
+
+    It only narrows the response down; _tile_matches still decides. Conditions
+    that cannot be expressed are therefore left out.
+    """
+    conditions = []
+    for column, names in (("host_name", tile["hosts"]), ("description", tile["services"])):
+        if names:
+            conditions.append({"op": "or", "expr": [
+                {"op": "~~", "left": column, "right": _glob_regex(n)} for n in names
+            ]})
+    for term in tile["service_labels"]:
+        if any("'" in key + (value or "") or (value is None and "*" in key) for key, value in term):
+            continue
+        conditions.append({"op": "or", "expr": [
+            {"op": "=", "left": "labels", "right": f"'{key}' '{value}'"}
+            if value is not None and "*" not in value else
+            {"op": "~", "left": "labels", "right": f"'{key}' '{_glob_regex(value) if value else '.'}'"}
+            for key, value in term
+        ]})
+    # Without any condition: match every service.
+    return {"op": "and", "expr": conditions or [{"op": ">=", "left": "state", "right": "0"}]}
 
 
 # comments_with_extra_info entries are [id, author, comment, entry_type, entry_time];
@@ -165,44 +236,76 @@ def _find_ticket(comment: str) -> str | None:
     match = _TICKET_RE.search(comment)
     return match.group(0).upper() if match else None
 
-async def _get_ok_counts(client: httpx2.AsyncClient) -> list[int | None]:
-    """Number of OK services per tile, from Checkmk's own per-host counters.
+async def _fetch(client: httpx2.AsyncClient, kind: str, columns: list[str], query: str | None = None) -> list[dict]:
+    """List hosts or services with the given columns."""
+    resp = await client.get(
+        f"{CMK_URL}/check_mk/api/1.0/domain-types/{kind}/collections/all",
+        headers={
+            "Authorization": f"Bearer {CMK_USER} {CMK_SECRET}",
+            "Accept": "application/json",
+        },
+        params={
+            **({"query": query} if query else {}),
+            **({"sites": [CMK_SITE]} if CMK_SITE else {}),
+            "columns": columns,
+        },
+    )
+    if not resp.is_success:
+        logger.error("Checkmk API error %s: %s", resp.status_code, resp.text)
+    resp.raise_for_status()
+    return [obj.get("extensions", {}) for obj in resp.json().get("value", [])]
 
-    Asking for hosts keeps the response small; listing every OK service would not.
-    A failure only blanks the OK counts, the problem lists stay usable.
+
+async def _count_ok_by_host(client: httpx2.AsyncClient, tiles: list[dict]) -> list[int]:
+    """For tiles that select whole hosts: add up Checkmk's per-host counters.
+
+    One small request for all of them; listing every OK service would be large.
     """
-    if not TILES:
-        return []
-    try:
-        resp = await client.get(
-            f"{CMK_URL}/check_mk/api/1.0/domain-types/host/collections/all",
-            headers={
-                "Authorization": f"Bearer {CMK_USER} {CMK_SECRET}",
-                "Accept": "application/json",
-            },
-            params={
-                **({"sites": [CMK_SITE]} if CMK_SITE else {}),
-                "columns": ["name", "tags", "labels", "num_services_ok"],
-            },
-        )
-        resp.raise_for_status()
-        counts = [0] * len(TILES)
-        for host in resp.json().get("value", []):
-            raw = host.get("extensions", {})
-            ext = {
-                "host_name": raw.get("name", ""),
-                "host_tags": raw.get("tags"),
-                "host_labels": raw.get("labels"),
-            }
-            if not _passes_filters(ext):
-                continue
-            for i, tile in enumerate(TILES):
-                if _tile_matches(tile, ext):
-                    counts[i] += int(raw.get("num_services_ok") or 0)
-        return counts
-    except Exception:
-        logger.exception("Failed to fetch OK counts for the tiles")
-        return [None] * len(TILES)
+    counts = [0] * len(tiles)
+    for host in await _fetch(client, "host", ["name", "tags", "labels", "num_services_ok"]):
+        ext = {
+            "host_name": host.get("name"),
+            "host_tags": host.get("tags"),
+            "host_labels": host.get("labels"),
+        }
+        for i, tile in enumerate(tiles):
+            if _tile_matches(tile, ext):
+                counts[i] += int(host.get("num_services_ok") or 0)
+    return counts
+
+
+async def _count_ok_services(client: httpx2.AsyncClient, tiles: list[dict]) -> list[int]:
+    """For tiles that select services: list their OK services, in one request for all."""
+    services = await _fetch(
+        client, "service",
+        ["host_name", "description", "host_tags", "host_labels", "labels"],
+        json.dumps({"op": "and", "expr": [
+            {"op": "=", "left": "state", "right": "0"},
+            {"op": "or", "expr": [_tile_query(tile) for tile in tiles]},
+        ]}),
+    )
+    return [sum(_tile_matches(tile, ext) for ext in services) for tile in tiles]
+
+
+async def _get_ok_counts(client: httpx2.AsyncClient) -> list[int | None]:
+    """OK count per tile. A failure only blanks these counts, the problem lists stay usable."""
+    by_service = [i for i, t in enumerate(TILES) if t["services"] or t["service_labels"]]
+    by_host = [i for i in range(len(TILES)) if i not in by_service]
+    jobs = [
+        (indexes, count(client, [TILES[i] for i in indexes]))
+        for indexes, count in ((by_service, _count_ok_services), (by_host, _count_ok_by_host))
+        if indexes
+    ]
+
+    counts: list[int | None] = [None] * len(TILES)
+    results = await asyncio.gather(*(job for _, job in jobs), return_exceptions=True)
+    for (indexes, _), result in zip(jobs, results):
+        if isinstance(result, BaseException):
+            logger.error("Failed to fetch OK counts for the tiles", exc_info=result)
+            continue
+        for i, count in zip(indexes, result):
+            counts[i] = count
+    return counts
 
 
 async def get_problems(client: httpx2.AsyncClient) -> dict:
@@ -213,42 +316,27 @@ async def get_problems(client: httpx2.AsyncClient) -> dict:
 
 
 async def _get_problem_services(client: httpx2.AsyncClient) -> dict:
-    resp = await client.get(
-        f"{CMK_URL}/check_mk/api/1.0/domain-types/service/collections/all",
-        headers={
-            "Authorization": f"Bearer {CMK_USER} {CMK_SECRET}",
-            "Accept": "application/json",
-        },
-        params={
-            "query": '{"op": ">=", "left": "state", "right": "1"}',
-            **({"sites": [CMK_SITE]} if CMK_SITE else {}),
-            "columns": [
-                "host_name",
-                "description",
-                "state",
-                "plugin_output",
-                "acknowledged",
-                "comments_with_extra_info",
-                "last_state_change",
-                "host_tags",
-                "host_labels",
-                "labels",
-            ],
-        },
+    services = await _fetch(
+        client, "service",
+        [
+            "host_name",
+            "description",
+            "state",
+            "plugin_output",
+            "acknowledged",
+            "comments_with_extra_info",
+            "last_state_change",
+            "host_tags",
+            "host_labels",
+            "labels",
+        ],
+        '{"op": ">=", "left": "state", "right": "1"}',
     )
-    if not resp.is_success:
-        logger.error("Checkmk API error %s: %s", resp.status_code, resp.text)
-    resp.raise_for_status()
-
-    services = resp.json().get("value", [])
 
     critical, warning, acknowledged = [], [], []
     tiles = [{"name": t["name"], "critical": 0, "warning": 0, "ok": None} for t in TILES]
 
-    for svc in services:
-        ext = svc.get("extensions", {})
-        if not _passes_filters(ext):
-            continue
+    for ext in services:
         # The acknowledgement text stays server-side: it can hold internal notes,
         # and this page is meant to be shown to clients. Only the ticket number goes out.
         ack_comment = " ".join(
@@ -265,13 +353,19 @@ async def _get_problem_services(client: httpx2.AsyncClient) -> dict:
         }
 
         if ext.get("acknowledged") and item["ticket"]:
-            acknowledged.append(item)
-            continue
-        severity, bucket = ("critical", critical) if item["state"] == 2 else ("warning", warning)
-        bucket.append(item)
-        for counts, tile in zip(tiles, TILES):
-            if _tile_matches(tile, ext):
-                counts[severity] += 1
+            severity, bucket = None, acknowledged
+        elif item["state"] == 2:
+            severity, bucket = "critical", critical
+        else:
+            severity, bucket = "warning", warning
+
+        if _passes_filters(ext):
+            bucket.append(item)
+        # Checked separately: a tile may count services the lists exclude.
+        if severity:
+            for counts, tile in zip(tiles, TILES):
+                if _tile_matches(tile, ext):
+                    counts[severity] += 1
 
     return {
         "critical":     critical,
