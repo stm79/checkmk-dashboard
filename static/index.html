@@ -99,7 +99,7 @@
   <!-- Critical -->
   <div class="card mb-2">
     <div class="card-header d-flex align-items-center gap-2">
-      <span class="badge badge-crit pulse">CRITICAL</span>
+      <span class="badge badge-crit" id="badgeCrit">CRITICAL</span>
       Open critical issues
     </div>
     <div class="card-body p-0">
@@ -245,6 +245,7 @@ async function refresh() {
     document.getElementById('countDown').textContent = down;
     document.getElementById('tileDown').classList.toggle('host-down', down > 0);
     document.getElementById('countCrit').textContent = data.critical.length;
+    document.getElementById('badgeCrit').classList.toggle('pulse', data.critical.length > 0);
     document.getElementById('countWarn').textContent = data.warning.length;
     document.getElementById('countAck').textContent  = data.acknowledged.length;
 
